@@ -1,0 +1,117 @@
+pipeline {
+    agent any
+
+    tools {
+        jdk 'jdk17'
+        nodejs 'node16'
+    }
+
+    environment {
+        SCANNER_HOME = tool 'sonar-scanner'
+    }
+
+    stages {
+
+        stage('Clean Workspace') {
+            steps {
+                cleanWs()
+            }
+        }
+
+        stage('Checkout from Git') {
+            steps {
+                git branch: 'main', url: 'https://github.com/N4si/DevSecOps-Project.git'
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            steps {
+                withSonarQubeEnv('sonar-server') {
+                    sh '''$SCANNER_HOME/bin/sonar-scanner \
+                        -Dsonar.projectName=Netflix \
+                        -Dsonar.projectKey=Netflix'''
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            steps {
+                script {
+                    waitForQualityGate abortPipeline: false, credentialsId: 'Sonar-token'
+                }
+            }
+        }
+
+        stage('Install Dependencies') {
+            steps {
+                sh 'npm install'
+            }
+        }
+
+        stage('OWASP FS Scan') {
+            steps {
+                dependencyCheck additionalArguments: '--scan ./ --disableYarnAudit --disableNodeAudit', odcInstallation: 'DP-Check'
+                dependencyCheckPublisher pattern: '**/dependency-check-report.xml'
+            }
+        }
+
+        stage('Trivy FS Scan') {
+            steps {
+                sh 'trivy fs . > trivyfs.txt'
+            }
+        }
+
+        stage('Docker Build & Push') {
+            steps {
+                script {
+                    withDockerRegistry(credentialsId: 'docker', toolName: 'docker') {
+                        sh 'docker build --build-arg TMDB_V3_API_KEY=<YOUR_TMDB_API_KEY> -t netflix .'
+                        sh 'docker tag netflix <YOUR_DOCKERHUB_USERNAME>/netflix:latest'
+                        sh 'docker push <YOUR_DOCKERHUB_USERNAME>/netflix:latest'
+                    }
+                }
+            }
+        }
+
+        stage('Trivy Image Scan') {
+            steps {
+                sh 'trivy image <YOUR_DOCKERHUB_USERNAME>/netflix:latest > trivyimage.txt'
+            }
+        }
+
+        stage('Deploy to Container') {
+            steps {
+                sh 'docker run -d -p 8081:80 <YOUR_DOCKERHUB_USERNAME>/netflix:latest'
+            }
+        }
+
+        stage('Update K8s Manifest in Git') {
+            steps {
+                script {
+                    withCredentials([usernamePassword(credentialsId: 'github-creds', usernameVariable: 'GIT_USER', passwordVariable: 'GIT_TOKEN')]) {
+                        sh '''
+                            git clone https://${GIT_USER}:${GIT_TOKEN}@github.com/${GIT_USER}/netflix-gitops.git
+                            cd netflix-gitops
+                            sed -i "s|image: .*netflix:.*|image: <YOUR_DOCKERHUB_USERNAME>/netflix:${BUILD_NUMBER}|g" deployment.yaml
+                            git config user.email "jenkins@ci.com"
+                            git config user.name "Jenkins CI"
+                            git add deployment.yaml
+                            git commit -m "Update image to build ${BUILD_NUMBER}"
+                            git push origin main
+                        '''
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            emailext attachLog: true,
+                subject: "'${currentBuild.result}' - Netflix Build #${env.BUILD_NUMBER}",
+                body: "Job: ${env.JOB_NAME}<br/>Build: ${env.BUILD_NUMBER}<br/>Status: ${currentBuild.result}<br/>URL: ${env.BUILD_URL}",
+                to: '<YOUR_EMAIL>',
+                attachmentsPattern: 'trivyfs.txt,trivyimage.txt'
+        }
+    }
+}
